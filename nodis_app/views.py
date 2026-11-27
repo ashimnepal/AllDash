@@ -48,7 +48,7 @@ CATEGORY_STYLES = {
 }
 DEFAULT_CATEGORY_STYLE = {"chip": "chip-soft-secondary", "legend": "legend-secondary"}
 
-NEPSE_API_BASE = "http://192.168.1.93:8000"
+NEPSE_API_BASE = settings.NEPSE_API_BASE
 # Which real NEPSE sectorName values feed each 'My Watchlist' category pill.
 WATCHLIST_SECTOR_CATEGORIES = {
     "Commercial Banks": "Banking",
@@ -1354,7 +1354,10 @@ def stockex(request):
     context.update(watchlist_json())
     context.update(family_members_json())
     ws_scheme = 'wss' if request.is_secure() else 'ws'
-    context['nepse_ws_url'] = f"{ws_scheme}://{settings.NEPSE_WS_HOST}"
+    # Default the live feed to the same machine serving this page so the
+    # browser can reach it whether it's on localhost or another LAN device.
+    ws_host = settings.NEPSE_WS_HOST or f"{request.get_host().split(':')[0]}:5555"
+    context['nepse_ws_url'] = f"{ws_scheme}://{ws_host}"
     return render(request, 'body/pages/stockex/stockex_dash.html', context)
 
 
