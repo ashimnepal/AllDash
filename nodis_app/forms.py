@@ -1,4 +1,5 @@
 from django import forms
+from django.conf import settings
 
 from .models import (
     AlertRecipient,
@@ -316,16 +317,15 @@ class FamilyPortfolioHoldingForm(forms.ModelForm):
 class PriceAlertForm(forms.ModelForm):
     """Matches the add/edit modals on the stock exchange 'Price Alerts' card.
 
-    `recipient` picks an existing AlertRecipient; `new_recipient_name`/`new_recipient_phone`
-    let the same modal create (or update the number of) a recipient inline instead, so a user
-    can type e.g. 'Ashmita' + her WhatsApp number once and reuse her from the dropdown after.
+    Existing recipients can be selected together with one new recipient.
     """
 
-    recipient = forms.ModelChoiceField(
+    recipients = forms.ModelMultipleChoiceField(
         queryset=AlertRecipient.objects.all(),
         required=False,
-        widget=forms.Select(attrs={"class": "form-select"}),
+        widget=forms.SelectMultiple(attrs={"class": "form-select"}),
     )
+    recipient = forms.ModelChoiceField(queryset=AlertRecipient.objects.all(), required=False)
     new_recipient_name = forms.CharField(
         required=False,
         widget=forms.TextInput(attrs={"class": "form-control", "placeholder": "Recipient's name"}),
@@ -378,11 +378,17 @@ class PriceAlertForm(forms.ModelForm):
             self.add_error("new_recipient_phone", "Enter a WhatsApp number for the new recipient.")
         if phone and not name:
             self.add_error("new_recipient_name", "Enter a name for the new recipient.")
+        if (not cleaned.get("recipients") and not cleaned.get("recipient")
+                and not name and not phone and not settings.WHATSAPP_TARGET_NUMBER):
+            self.add_error("recipients", "Select a recipient or configure a default WhatsApp number.")
         return cleaned
 
-    def resolve_recipient(self):
-        """Call after is_valid(): returns the AlertRecipient to attach, creating/updating one if
-        a new name+phone were typed instead of an existing recipient being picked from the list."""
+    def resolve_recipients(self):
+        """Return selected recipients, creating or updating an inline recipient if supplied."""
+        recipients = list(self.cleaned_data["recipients"])
+        legacy_recipient = self.cleaned_data.get("recipient")
+        if legacy_recipient and legacy_recipient not in recipients:
+            recipients.append(legacy_recipient)
         name = (self.cleaned_data.get("new_recipient_name") or "").strip()
         phone = (self.cleaned_data.get("new_recipient_phone") or "").strip()
         if name and phone:
@@ -392,8 +398,9 @@ class PriceAlertForm(forms.ModelForm):
             if not created and recipient.phone_number != phone:
                 recipient.phone_number = phone
                 recipient.save(update_fields=["phone_number"])
-            return recipient
-        return self.cleaned_data.get("recipient")
+            if recipient not in recipients:
+                recipients.append(recipient)
+        return recipients
 
 
 class CurrencyConverterForm(forms.Form):

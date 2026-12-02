@@ -27,7 +27,7 @@ def main() -> None:
     print(f"Sending test WhatsApp message{f' to {phone}' if phone else ' to the default number'}...")
     ok = send_whatsapp_message(text, phone_number=phone)
     if ok:
-        print("SUCCESS: send_whatsapp_message() reported the message was delivered.")
+        print("SUCCESS: message submitted in WhatsApp Web; confirm receipt with the recipient.")
     else:
         print("FAILED: send_whatsapp_message() returned False - check the logged warning/exception above.")
         sys.exit(1)

@@ -461,7 +461,7 @@
       });
   }
 
-  /* ---------------- REST fallback polling (only runs while the websocket is down) ---------------- */
+  /* ---------------- REST polling until the websocket supplies live data ---------------- */
   let restPollTimer = null;
   function startRestFallbackPolling() {
     if (restPollTimer) return; // already polling, avoid duplicate timers
@@ -522,7 +522,7 @@
 
     ws.onopen = () => {
       wsReconnectAttempts = 0;
-      stopRestFallbackPolling();
+      startRestFallbackPolling();
     };
 
     ws.onmessage = (event) => {
@@ -538,6 +538,7 @@
         console.warn('Unrecognized NEPSE websocket message shape, ignoring', raw);
         return;
       }
+      stopRestFallbackPolling();
       applyLivePayload(payload);
     };
 

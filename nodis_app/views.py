@@ -1,7 +1,7 @@
 import logging
 import random
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from datetime import timezone as dt_timezone
 from urllib.parse import quote
 
@@ -9,6 +9,7 @@ import requests
 from django.conf import settings
 from django.contrib import messages
 from django.core.cache import cache
+from django.db import transaction
 from django.db.models import Prefetch, Q, Sum
 from django.db.models.functions import TruncMonth
 from django.http import JsonResponse
@@ -34,7 +35,7 @@ from .forms import (
     PriceAlertForm,
 )
 from .models import Budget, Expense, FamilyMember, FamilyPortfolioHolding, Income, MoneyToGet, MoneyToPay
-from .models import AlertRecipient, NepalSavingsTransaction, PortfolioHolding, PriceAlert
+from .models import AlertRecipient, NepalSavingsTransaction, PortfolioHolding, PriceAlert, PriceAlertDelivery
 from .nepali_holidays import get_year_holidays
 from .whatsapp_web import send_whatsapp_message
 
@@ -173,7 +174,17 @@ def get_f1_standings():
     if cached is not None:
         return cached
 
-    session_keys = [s['session_key'] for s in get_f1_season_race_sessions(timezone.now().year)]
+    sessions = get_f1_season_race_sessions(timezone.now().year)
+    session_keys = [s['session_key'] for s in sessions]
+    if not sessions:
+        # No completed race yet this season - there is no championship data to show.
+        result = ([], [])
+        cache.set(F1_STANDINGS_CACHE_KEY, result, F1_STANDINGS_CACHE_TTL)
+        return result
+    # OpenF1's championship endpoints 404 on session_key=latest when the "latest" session
+    # has no championship rows (e.g. an upcoming race weekend), so query the most
+    # recently completed race explicitly instead.
+    latest_race_key = max(sessions, key=lambda s: s['date_end'])['session_key']
 
     # /drivers?session_key=latest misses drivers who already left the grid mid-season, so pull
     # info from every race session this year instead (a single OR-filtered request).
@@ -189,7 +200,7 @@ def get_f1_standings():
             driver_info[d['driver_number']] = d
 
     driver_champ_resp = requests.get(
-        f'{OPENF1_API_BASE}/championship_drivers', params={'session_key': 'latest'}, timeout=5
+        f'{OPENF1_API_BASE}/championship_drivers', params={'session_key': latest_race_key}, timeout=5
     )
     driver_champ_resp.raise_for_status()
     driver_rows = sorted(driver_champ_resp.json(), key=lambda r: r['position_current'])
@@ -215,7 +226,7 @@ def get_f1_standings():
     ]
 
     team_champ_resp = requests.get(
-        f'{OPENF1_API_BASE}/championship_teams', params={'session_key': 'latest'}, timeout=5
+        f'{OPENF1_API_BASE}/championship_teams', params={'session_key': latest_race_key}, timeout=5
     )
     team_champ_resp.raise_for_status()
     team_rows = sorted(team_champ_resp.json(), key=lambda r: r['position_current'])
@@ -1452,10 +1463,10 @@ def get_nepse_losers_data():
     return _cached_nepse_json(NEPSE_LOSERS_CACHE_KEY, "/TopLosers")
 
 
-def get_nepse_price_map():
+def get_nepse_price_map(allow_stale=True):
     """Symbol -> {name, price, change_percent, volume} from the LAN NEPSE PriceVolume feed, cached briefly.
 
-    Falls back to the last successfully fetched snapshot when the Mac mini is unreachable
+    When allowed, falls back to the last successfully fetched snapshot when the API is unreachable
     (same reasoning as `_cached_nepse_json` above) so portfolio/alerts/watchlist keep showing
     real last-known prices instead of every holding resetting to "no change" (current price
     = buy price, 0% profit) the instant this falls back to an empty map.
@@ -1468,7 +1479,7 @@ def get_nepse_price_map():
         rows = _nepse_get_json("/PriceVolume")
     except requests.RequestException:
         stale = cache.get(PORTFOLIO_PRICE_CACHE_KEY + NEPSE_STALE_CACHE_SUFFIX)
-        if stale is not None:
+        if allow_stale and stale is not None:
             return stale
         raise
 
@@ -1872,10 +1883,15 @@ def _price_alert_status(alert, current_price):
     if alert.is_triggered:
         if alert.triggered_direction == PriceAlert.UP:
             status_text = f"{action_label} signal — crossed above Rs {target:,.2f}"
-        else:
+        elif alert.triggered_direction == PriceAlert.AT:
+            status_text = f"{action_label} signal — reached Rs {target:,.2f}"
+        elif alert.triggered_direction == PriceAlert.DOWN:
             status_text = f"{action_label} signal — dropped below Rs {target:,.2f}"
+        else:
+            status_text = f"{action_label} signal — triggered at Rs {target:,.2f}"
     else:
         status_text = f"{action_label} alert — notify when price hits Rs {target:,.2f}"
+    recipients = list(alert.recipients.all())
     return {
         "id": alert.id,
         "symbol": alert.symbol,
@@ -1885,11 +1901,13 @@ def _price_alert_status(alert, current_price):
         "target_price": target,
         "current_price": current_price,
         "is_triggered": alert.is_triggered,
+        "message_sent": alert.message_sent,
         "direction": alert.triggered_direction,
         "status_text": status_text,
         "triggered_at": alert.triggered_at.isoformat() if alert.triggered_at else None,
-        "recipient_id": alert.recipient_id,
-        "recipient_name": alert.recipient.name if alert.recipient else "",
+        "recipient_ids": [recipient.id for recipient in recipients],
+        "recipient_name": ", ".join(recipient.name for recipient in recipients)
+            or ("Default number" if alert.use_default_recipient else "No recipient available"),
         "holder_id": alert.holder_id,
         "holder_name": alert.holder.name if alert.holder else "",
     }
@@ -1904,7 +1922,7 @@ def price_alerts_json(extra=None):
 
     rows = []
     active_count = 0
-    for alert in PriceAlert.objects.select_related("recipient", "holder"):
+    for alert in PriceAlert.objects.select_related("holder").prefetch_related("recipients"):
         info = price_map.get(alert.symbol)
         current_price = float(info["price"]) if info and info.get("price") is not None else float(alert.last_price or alert.target_price)
         if not alert.is_triggered:
@@ -1926,7 +1944,9 @@ def price_alert_add(request):
     form = PriceAlertForm(request.POST)
     if form.is_valid():
         alert = form.save(commit=False)
-        alert.recipient = form.resolve_recipient()
+        recipients = form.resolve_recipients()
+        alert.recipient = recipients[0] if recipients else None
+        alert.use_default_recipient = not recipients
         alert.holder = form.cleaned_data.get("holder")
         try:
             info = get_nepse_price_map().get(alert.symbol)
@@ -1936,7 +1956,9 @@ def price_alert_add(request):
             alert.last_price = info["price"]
             if not alert.company_name:
                 alert.company_name = info["name"]
-        alert.save()
+        with transaction.atomic():
+            alert.save()
+            alert.recipients.set(recipients)
         return JsonResponse(price_alerts_json({'success': True, 'message': 'Alert created.'}))
     return JsonResponse({
         'success': False,
@@ -1951,18 +1973,24 @@ def price_alert_update(request, pk):
     form = PriceAlertForm(request.POST, instance=alert)
     if form.is_valid():
         alert = form.save(commit=False)
-        alert.recipient = form.resolve_recipient()
+        recipients = form.resolve_recipients()
+        alert.recipient = recipients[0] if recipients else None
+        alert.use_default_recipient = not recipients
         alert.holder = form.cleaned_data.get("holder")
         # Editing re-arms the alert with a fresh baseline price.
         alert.is_triggered = False
         alert.triggered_direction = ""
         alert.triggered_at = None
+        alert.message_sent = False
         try:
             info = get_nepse_price_map().get(alert.symbol)
         except (requests.RequestException, ValueError):
             info = None
         alert.last_price = info["price"] if info else None
-        alert.save()
+        with transaction.atomic():
+            alert.save()
+            alert.recipients.set(recipients)
+            alert.deliveries.all().delete()
         return JsonResponse(price_alerts_json({'success': True, 'message': 'Alert updated.'}))
     return JsonResponse({
         'success': False,
@@ -1978,9 +2006,13 @@ def price_alert_delete(request, pk):
     return JsonResponse(price_alerts_json({'success': True, 'message': 'Alert removed.'}))
 
 
-def _alert_message_text(alert, target, current_price, crossed_up):
+def _alert_message_text(alert, target, current_price, direction):
     action_word = "BUY" if alert.action == PriceAlert.BUY else "SELL"
-    direction_text = "crossed above" if crossed_up else "dropped below"
+    direction_text = {
+        PriceAlert.UP: "crossed above",
+        PriceAlert.DOWN: "dropped below",
+        PriceAlert.AT: "reached",
+    }[direction]
     holder_line = f" [{alert.holder.name}'s holding]" if alert.holder_id else ""
     return (
         f"\U0001F514 {alert.symbol} {action_word} ALERT{holder_line}: price {direction_text} "
@@ -1989,35 +2021,15 @@ def _alert_message_text(alert, target, current_price, crossed_up):
 
 
 def evaluate_price_alerts():
-    """Check untriggered PriceAlerts against live prices, flip+WhatsApp any that just crossed target.
-
-    Shared by the dashboard's poll endpoint (price_alerts_check) and the check_price_alerts
-    management command, so a triggered alert is only ever messaged once regardless of which
-    caller notices it first (the DB's is_triggered flag is the single source of truth).
-    Also retries delivery for any already-triggered alert whose WhatsApp message previously
-    failed to send (e.g. Firefox/geckodriver wasn't running at the time) - without this,
-    a failed send was silently lost forever since the alert never gets re-checked.
-    Returns the list of status dicts for alerts that triggered on this call.
-    """
-    # Retry any previously-triggered alert that never actually got its message delivered.
-    for alert in PriceAlert.objects.filter(is_triggered=True, message_sent=False).select_related("recipient", "holder"):
-        target = float(alert.target_price)
-        current_price = float(alert.last_price) if alert.last_price is not None else target
-        crossed_up = alert.triggered_direction == PriceAlert.UP
-        sent = send_whatsapp_message(
-            _alert_message_text(alert, target, current_price, crossed_up),
-            phone_number=alert.recipient.phone_number if alert.recipient else None,
-        )
-        alert.message_sent = sent
-        alert.save(update_fields=["message_sent"])
-
-    try:
-        price_map = get_nepse_price_map()
-    except (requests.RequestException, ValueError):
-        return []
-
+    """Evaluate prices and retry individual pending WhatsApp submissions."""
     triggered_now = []
-    for alert in PriceAlert.objects.filter(is_triggered=False).select_related("recipient", "holder"):
+    try:
+        price_map = get_nepse_price_map(allow_stale=False)
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Cannot check price alerts: NEPSE prices unavailable: %s", exc)
+        price_map = {}
+
+    for alert in PriceAlert.objects.filter(is_triggered=False).select_related("holder").prefetch_related("recipients"):
         info = price_map.get(alert.symbol)
         if not info or info.get("price") is None:
             continue
@@ -2025,28 +2037,67 @@ def evaluate_price_alerts():
         target = float(alert.target_price)
         last_price = float(alert.last_price) if alert.last_price is not None else None
 
-        if last_price is None:
-            alert.last_price = current_price
-            alert.save(update_fields=["last_price"])
-            continue
-
-        crossed_up = last_price < target <= current_price
-        crossed_down = last_price > target >= current_price
-        if crossed_up or crossed_down:
-            alert.is_triggered = True
-            alert.triggered_direction = PriceAlert.UP if crossed_up else PriceAlert.DOWN
-            alert.triggered_at = timezone.now()
-            alert.last_price = current_price
-            sent = send_whatsapp_message(
-                _alert_message_text(alert, target, current_price, crossed_up),
-                phone_number=alert.recipient.phone_number if alert.recipient else None,
-            )
-            alert.message_sent = sent
-            alert.save()
-            triggered_now.append(_price_alert_status(alert, current_price))
+        if current_price == target or last_price == target:
+            direction = PriceAlert.AT
+        elif last_price is not None and last_price < target < current_price:
+            direction = PriceAlert.UP
+        elif last_price is not None and last_price > target > current_price:
+            direction = PriceAlert.DOWN
         else:
-            alert.last_price = current_price
-            alert.save(update_fields=["last_price"])
+            direction = None
+
+        if direction:
+            with transaction.atomic():
+                changed = PriceAlert.objects.filter(
+                    pk=alert.pk, is_triggered=False, last_price=alert.last_price,
+                ).update(is_triggered=True, triggered_direction=direction,
+                         triggered_at=timezone.now(), last_price=current_price, message_sent=False)
+                if changed:
+                    numbers = {}
+                    for recipient in alert.recipients.all():
+                        digits = "".join(ch for ch in recipient.phone_number if ch.isdigit())
+                        numbers.setdefault(digits, recipient.phone_number)
+                    if not numbers and not alert.use_default_recipient:
+                        logger.error("Price alert %s has no remaining recipients", alert.pk)
+                    phones = numbers.values() if numbers else ([""] if alert.use_default_recipient else [])
+                    for phone in phones:
+                        PriceAlertDelivery.objects.create(alert_id=alert.pk, phone_number=phone)
+            if changed:
+                alert.refresh_from_db()
+                triggered_now.append(_price_alert_status(alert, current_price))
+        else:
+            PriceAlert.objects.filter(
+                pk=alert.pk, is_triggered=False, last_price=alert.last_price,
+            ).update(last_price=current_price)
+
+    pending = PriceAlertDelivery.objects.filter(
+        alert__is_triggered=True, message_sent=False,
+    ).select_related("alert__holder")
+    for delivery in pending:
+        claim_time = timezone.now()
+        claimed = PriceAlertDelivery.objects.filter(
+            pk=delivery.pk, message_sent=False, alert__is_triggered=True,
+        ).filter(Q(claimed_at__isnull=True) | Q(claimed_at__lt=claim_time - timedelta(minutes=5))).update(
+            claimed_at=claim_time,
+        )
+        if not claimed:
+            continue
+        alert = delivery.alert
+        target = float(alert.target_price)
+        current_price = float(alert.last_price) if alert.last_price is not None else target
+        if alert.triggered_direction not in (PriceAlert.UP, PriceAlert.DOWN, PriceAlert.AT):
+            logger.error("Cannot send price alert %s: trigger direction is missing or invalid", alert.pk)
+            PriceAlertDelivery.objects.filter(pk=delivery.pk, claimed_at=claim_time).update(claimed_at=None)
+            continue
+        sent = send_whatsapp_message(
+            _alert_message_text(alert, target, current_price, alert.triggered_direction),
+            phone_number=delivery.phone_number or None,
+        )
+        updated = PriceAlertDelivery.objects.filter(pk=delivery.pk, claimed_at=claim_time).update(
+            message_sent=sent, claimed_at=None,
+        )
+        if updated and sent and not PriceAlertDelivery.objects.filter(alert_id=alert.pk, message_sent=False).exists():
+            PriceAlert.objects.filter(pk=alert.pk, is_triggered=True).update(message_sent=True)
 
     return triggered_now
 
@@ -2092,7 +2143,7 @@ def price_alerts_send_test(request):
     timestamp = timezone.now().strftime("%Y-%m-%d %H:%M")
     text = (
         f"\u2705 AllDash test message - messaging system check at {timestamp}. "
-        "If you got this, price alerts will reach you."
+        "This is a test of the WhatsApp messaging connection."
     )
 
     results = []
@@ -2104,7 +2155,7 @@ def price_alerts_send_test(request):
 
     return JsonResponse({
         "success": sent_count > 0,
-        "message": f"Sent test message to {sent_count} of {len(results)} number(s).",
+        "message": f"Submitted test message to {sent_count} of {len(results)} number(s). Confirm receipt with each recipient.",
         "results": results,
     })
 

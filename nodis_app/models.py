@@ -189,9 +189,11 @@ class PriceAlert(models.Model):
 
     UP = "up"
     DOWN = "down"
+    AT = "at"
     DIRECTION_CHOICES = [
         (UP, "Crossed above"),
         (DOWN, "Dropped below"),
+        (AT, "Reached"),
     ]
 
     BUY = "buy"
@@ -209,6 +211,8 @@ class PriceAlert(models.Model):
     recipient = models.ForeignKey(
         AlertRecipient, on_delete=models.SET_NULL, null=True, blank=True, related_name="alerts"
     )
+    recipients = models.ManyToManyField(AlertRecipient, blank=True, related_name="price_alerts")
+    use_default_recipient = models.BooleanField(default=True)
     holder = models.ForeignKey(
         FamilyMember,
         on_delete=models.SET_NULL,
@@ -221,7 +225,7 @@ class PriceAlert(models.Model):
     triggered_direction = models.CharField(max_length=4, choices=DIRECTION_CHOICES, blank=True)
     triggered_at = models.DateTimeField(null=True, blank=True)
     message_sent = models.BooleanField(
-        default=False, help_text="Whether the WhatsApp alert message was actually delivered."
+        default=False, help_text="Whether all WhatsApp alert messages were submitted."
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -230,3 +234,10 @@ class PriceAlert(models.Model):
 
     def __str__(self):
         return f"{self.symbol} @ Rs {self.target_price}"
+
+
+class PriceAlertDelivery(models.Model):
+    alert = models.ForeignKey(PriceAlert, on_delete=models.CASCADE, related_name="deliveries")
+    phone_number = models.CharField(max_length=20, blank=True)
+    message_sent = models.BooleanField(default=False)
+    claimed_at = models.DateTimeField(null=True, blank=True)

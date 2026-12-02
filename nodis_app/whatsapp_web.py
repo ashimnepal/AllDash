@@ -29,13 +29,13 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 logger = logging.getLogger(__name__)
 
 # WhatsApp Web's DOM/attribute names change across redesigns, so each of these tries a
 # couple of known variants rather than betting on one exact selector.
 MESSAGE_BOX_SELECTOR = "div[contenteditable='true'][data-tab], div[contenteditable='true'][aria-label='Type a message']"
-SEND_BUTTON_SELECTOR = "button[aria-label='Send'], span[data-icon='send'], span[data-icon='wds-ic-send-filled']"
 CONTINUE_TO_CHAT_XPATH = "//div[@role='button'][contains(., 'Continue to Chat')]"
 WAIT_SECONDS = 20
 
@@ -59,9 +59,8 @@ def send_whatsapp_message(text, phone_number=None):
     """Send `text` via the open WhatsApp Web tab to `phone_number`, or settings.WHATSAPP_TARGET_NUMBER
     if no recipient-specific number is given (e.g. an alert with no AlertRecipient assigned).
 
-    Returns True on success, False otherwise (Chrome not running with the debug port,
-    no WhatsApp Web tab open, DOM/selectors changed, etc). Never raises - callers
-    (price alert checks) must not crash if the browser feed is unavailable.
+    Returns True when the message was submitted in WhatsApp Web, not when delivered.
+    Returns False if the browser feed or compose box is unavailable.
     """
     phone = re.sub(r"\D", "", phone_number or settings.WHATSAPP_TARGET_NUMBER or "")
     if not phone:
@@ -70,7 +69,7 @@ def send_whatsapp_message(text, phone_number=None):
 
     try:
         driver = _attach_driver()
-    except WebDriverException:
+    except (WebDriverException, Urllib3HTTPError):
         logger.exception(
             "Could not attach to geckodriver at %s - is it running with --connect-existing?",
             settings.WHATSAPP_GECKODRIVER_ADDRESS,
@@ -125,15 +124,11 @@ def send_whatsapp_message(text, phone_number=None):
                 return False
             message_box.send_keys(Keys.ENTER)
         except TimeoutException:
-            # Compose box selector didn't match this WhatsApp Web version - fall back
-            # to clicking the send icon/button directly.
-            send_button = WebDriverWait(driver, WAIT_SECONDS).until(
-                EC.element_to_be_clickable((By.CSS_SELECTOR, SEND_BUTTON_SELECTOR))
-            )
-            send_button.click()
+            logger.warning("WhatsApp compose box was unavailable; message was not submitted")
+            return False
         time.sleep(1)  # give WhatsApp a moment to actually dispatch the message
         return True
-    except WebDriverException:
+    except (WebDriverException, Urllib3HTTPError):
         logger.exception("Selenium failed to send the WhatsApp message")
         return False
     finally:
@@ -142,5 +137,5 @@ def send_whatsapp_message(text, phone_number=None):
         # quit() here does NOT close the actual Firefox window/tab.
         try:
             driver.quit()
-        except WebDriverException:
-            pass
+        except (WebDriverException, Urllib3HTTPError):
+            logger.warning("Could not close the geckodriver session", exc_info=True)

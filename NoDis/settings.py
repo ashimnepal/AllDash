@@ -20,12 +20,14 @@ EXCHANGERATE_API_KEY = os.environ.get('EXCHANGERATE_API_KEY', '')
 FOOTBALL_DATA_API_TOKEN = os.environ.get('FOOTBALL_DATA_API_TOKEN', '')
 
 # Base URL of the NEPSE REST API (FastAPI service serving /PriceVolume, /Summary, etc.).
-NEPSE_API_BASE = os.environ.get('NEPSE_API_BASE', 'http://127.0.0.1:8000')
+NEPSE_API_BASE = (os.environ.get('NEPSE_API_BASE') or '').strip().rstrip('/')
+if not NEPSE_API_BASE:
+    raise RuntimeError('NEPSE_API_BASE is required. Set it in .env to the NEPSE FastAPI base URL.')
 
 # host:port of the NEPSE websocket feed (scheme is derived per-request in
 # views.stockex so HTTPS deployments get wss:// automatically). Leave empty to
 # default to the same host the page was served from, on port 5555.
-NEPSE_WS_HOST = os.environ.get('NEPSE_WS_HOST', '')
+NEPSE_WS_HOST = os.environ.get('NEPSE_WS_HOST') or ''
 
 # WhatsApp price alerts: drives an already-logged-in WhatsApp Web tab in Firefox via
 # Selenium (see nodis_app/whatsapp_web.py for one-time setup). Both read from .env.

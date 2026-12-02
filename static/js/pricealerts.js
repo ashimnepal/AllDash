@@ -60,26 +60,31 @@
         function toggleNewRecipientFields(selectEl, fieldsEl) {
             if (!selectEl || !fieldsEl) return;
             selectEl.addEventListener('change', function () {
-                fieldsEl.classList.toggle('d-none', selectEl.value !== '__new__');
+                const adding = Array.from(selectEl.selectedOptions).some(function (option) {
+                    return option.value === '__new__';
+                });
+                fieldsEl.classList.toggle('d-none', !adding);
+                if (!adding) fieldsEl.querySelectorAll('input').forEach(function (input) { input.value = ''; });
             });
         }
         toggleNewRecipientFields(addRecipientSelect, addNewRecipientFields);
         toggleNewRecipientFields(editRecipientSelect, editNewRecipientFields);
 
-        function populateRecipientSelect(selectEl, recipients, selectedId) {
+        function populateRecipientSelect(selectEl, recipients, selectedIds) {
             if (!selectEl) return;
-            selectEl.innerHTML = '<option value="">Default number</option>';
+            selectEl.innerHTML = '';
             recipients.forEach(function (r) {
                 const option = document.createElement('option');
                 option.value = r.id;
                 option.textContent = r.name;
+                option.selected = selectedIds.includes(String(r.id));
                 selectEl.appendChild(option);
             });
             const newOption = document.createElement('option');
             newOption.value = '__new__';
             newOption.textContent = '+ Add new recipient\u2026';
+            newOption.selected = selectedIds.includes('__new__');
             selectEl.appendChild(newOption);
-            selectEl.value = selectedId ? String(selectedId) : '';
         }
 
         function populateSymbolSelect(selectEl, symbols) {
@@ -127,7 +132,7 @@
             row.setAttribute('data-symbol', alert.symbol);
             row.setAttribute('data-target-price', alert.target_price);
             row.setAttribute('data-action', alert.action);
-            row.setAttribute('data-recipient-id', alert.recipient_id || '');
+            row.setAttribute('data-recipient-ids', (alert.recipient_ids || []).join(','));
             row.setAttribute('data-holder-id', alert.holder_id || '');
 
             const actionChipClass = alert.action === 'buy' ? 'chip-soft-success' : 'chip-soft-danger';
@@ -140,6 +145,7 @@
                     '<p class="mb-0 text-muted stock-sub"></p>' +
                     '<p class="mb-0 text-muted stock-sub alert-holder-line d-none"></p>' +
                     '<p class="mb-0 text-muted stock-sub alert-recipient-line"></p>' +
+                    '<p class="mb-0 text-muted stock-sub alert-delivery-line"></p>' +
                 '</div>' +
                 '<span class="chip ' + actionChipClass + '"></span>' +
                 '<span class="chip ' + chipClass + '">' + chipText + '</span>' +
@@ -156,6 +162,9 @@
                 holderLineEl.classList.remove('d-none');
             }
             row.querySelector('.alert-recipient-line').textContent = 'Notifies: ' + (alert.recipient_name || 'Default number');
+            row.querySelector('.alert-delivery-line').textContent = alert.is_triggered
+                ? (alert.message_sent ? 'WhatsApp submitted; confirm receipt' : 'WhatsApp pending; will retry')
+                : '';
             row.querySelector('.chip.' + actionChipClass).textContent = alert.action_display || '';
             return row;
         }
@@ -177,8 +186,8 @@
                 activeBadgeEl.textContent = data.price_alerts_active_count + ' active';
             }
             if (data.alert_recipients) {
-                const addCurrent = addRecipientSelect ? addRecipientSelect.value : '';
-                const editCurrent = editRecipientSelect ? editRecipientSelect.value : '';
+                const addCurrent = addRecipientSelect ? Array.from(addRecipientSelect.selectedOptions, function (option) { return option.value; }) : [];
+                const editCurrent = editRecipientSelect ? Array.from(editRecipientSelect.selectedOptions, function (option) { return option.value; }) : [];
                 populateRecipientSelect(addRecipientSelect, data.alert_recipients, addCurrent);
                 populateRecipientSelect(editRecipientSelect, data.alert_recipients, editCurrent);
             }
@@ -253,10 +262,32 @@
             });
         }
 
+        function prepareRecipients(form, formData) {
+            const selected = formData.getAll('recipients');
+            if (selected.includes('__new__')) {
+                const errors = {};
+                if (!String(formData.get('new_recipient_name') || '').trim()) {
+                    errors.new_recipient_name = ['Enter a name for the new recipient.'];
+                }
+                if (!String(formData.get('new_recipient_phone') || '').trim()) {
+                    errors.new_recipient_phone = ['Enter a WhatsApp number for the new recipient.'];
+                }
+                if (Object.keys(errors).length) {
+                    showFieldErrors(form, errors);
+                    return false;
+                }
+            }
+            formData.delete('recipients');
+            selected.filter(function (value) { return value !== '__new__'; }).forEach(function (value) {
+                formData.append('recipients', value);
+            });
+            return true;
+        }
+
         function openEditModal(row) {
             if (!editModalEl || !window.bootstrap) return;
             const symbol = row.getAttribute('data-symbol');
-            const recipientId = row.getAttribute('data-recipient-id') || '';
+            const recipientIds = (row.getAttribute('data-recipient-ids') || '').split(',').filter(Boolean);
             const holderId = row.getAttribute('data-holder-id') || '';
 
             editIdInput.value = row.getAttribute('data-id');
@@ -264,8 +295,15 @@
             editCompanyNameInput.value = '';
             if (editActionSelect) editActionSelect.value = row.getAttribute('data-action') || 'buy';
             if (editHolderSelect) editHolderSelect.value = holderId;
-            if (editRecipientSelect) editRecipientSelect.value = recipientId;
-            if (editNewRecipientFields) editNewRecipientFields.classList.add('d-none');
+            if (editRecipientSelect) {
+                Array.from(editRecipientSelect.options).forEach(function (option) {
+                    option.selected = recipientIds.includes(option.value);
+                });
+            }
+            if (editNewRecipientFields) {
+                editNewRecipientFields.classList.add('d-none');
+                editNewRecipientFields.querySelectorAll('input').forEach(function (input) { input.value = ''; });
+            }
 
             symbolsPromise.then(function () {
                 if (editSymbolSelect) editSymbolSelect.value = symbol;
@@ -301,7 +339,7 @@
                 e.preventDefault();
                 clearFieldErrors(addForm);
                 const formData = new FormData(addForm);
-                if (formData.get('recipient') === '__new__') formData.set('recipient', '');
+                if (!prepareRecipients(addForm, formData)) return;
                 formData.set('csrfmiddlewaretoken', getCsrfToken());
                 postJson('/stockex_dash/alerts/add/', formData).then(function (result) {
                     if (result.ok && result.data.success) {
@@ -324,7 +362,7 @@
                 clearFieldErrors(editForm);
                 const id = editIdInput.value;
                 const formData = new FormData(editForm);
-                if (formData.get('recipient') === '__new__') formData.set('recipient', '');
+                if (!prepareRecipients(editForm, formData)) return;
                 formData.set('csrfmiddlewaretoken', getCsrfToken());
                 postJson('/stockex_dash/alerts/' + id + '/update/', formData).then(function (result) {
                     if (result.ok && result.data.success) {
@@ -340,6 +378,7 @@
 
         if (testBtn) {
             testBtn.addEventListener('click', function () {
+                if (!window.confirm('Send a test message to every registered recipient and the configured default number?')) return;
                 testBtn.disabled = true;
                 const originalText = testBtn.textContent;
                 testBtn.textContent = 'Sending test messages…';
@@ -349,8 +388,8 @@
                     const data = result.data || {};
                     (data.results || []).forEach(function (r) {
                         showInfoToast(
-                            r.sent ? '\u2705 Test sent' : '\u274C Test failed',
-                            r.label + ' (' + r.phone_number + ')' + (r.sent ? ' received the test message.' : ' did not receive it.'),
+                            r.sent ? '\u2705 Test submitted' : '\u274C Test failed',
+                            r.label + ' (' + r.phone_number + ')' + (r.sent ? ': confirm the message was received.' : ': message could not be submitted.'),
                             !r.sent
                         );
                     });
